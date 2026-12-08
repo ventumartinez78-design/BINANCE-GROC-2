@@ -23,9 +23,22 @@ import logging
 import os
 import sys
 import time
+from datetime import datetime, timezone
 
 import httpx
 import websockets
+
+try:
+    from zoneinfo import ZoneInfo
+
+    TZ = ZoneInfo(os.environ.get("TZ_NAME", "Europe/Madrid"))
+except Exception:  # sin base de datos de zonas horarias → UTC
+    TZ = timezone.utc
+
+
+def hhmmss(ts):
+    return datetime.fromtimestamp(ts, TZ).strftime("%H:%M:%S")
+
 
 try:
     import orjson
@@ -44,17 +57,31 @@ TG_RETRIES = int(os.environ.get("TG_RETRIES", "3"))
 QUOTE = os.environ.get("QUOTE_ASSET", "USDT")
 INTERVAL = os.environ.get("INTERVAL", "1m")
 WINDOW = int(os.environ.get("WINDOW", "20"))
-VOL_RATIO = float(os.environ.get("VOL_RATIO", "3"))
+VOL_RATIO = float(os.environ.get("VOL_RATIO", "5"))
 MIN_MOVE = float(os.environ.get("MIN_MOVE", "0.02"))
-MIN_QUOTE_VOL = float(os.environ.get("MIN_QUOTE_VOL", "50000"))
+MIN_QUOTE_VOL = float(os.environ.get("MIN_QUOTE_VOL", "150000"))
 COOLDOWN = int(os.environ.get("COOLDOWN", "900"))
 # Alerta en dos niveles: AVISO TEMPRANO (EARLY_MOVE) y CONFIRMADO (MIN_MOVE)
 EARLY_ENABLED = os.environ.get("EARLY_ENABLED", "1") == "1"
-EARLY_MOVE = float(os.environ.get("EARLY_MOVE", "0.007"))
+CONFIRM_ENABLED = os.environ.get("CONFIRM_ENABLED", "0") == "1"  # 0 = una sola señal, sin segunda de confirmación
+EARLY_MOVE = float(os.environ.get("EARLY_MOVE", "0.01"))
+# Ventana móvil: la subida se mide desde el MÍNIMO de los últimos ROLL_SECONDS, no desde la apertura de la vela
+ROLL_SECONDS = int(os.environ.get("ROLL_SECONDS", "60"))
+# Si ya subió más que esto en la ventana, la señal llega tarde: se descarta (0 = sin límite)
+MAX_MOVE = float(os.environ.get("MAX_MOVE", "0.08"))
 # Presión compradora mínima: parte del volumen de la vela que fue compra agresiva (taker buy)
-MIN_BUY_PCT = float(os.environ.get("MIN_BUY_PCT", "0.60"))
+MIN_BUY_PCT = float(os.environ.get("MIN_BUY_PCT", "0.65"))
+# Dónde cierra la vela dentro de su rango (0 = mínimo, 1 = máximo). Descarta picos que ya se están devolviendo.
+MIN_CLOSE_POS = float(os.environ.get("MIN_CLOSE_POS", "0.75"))
+# Tope de señales de volumen por hora (0 = sin tope)
+MAX_ALERTS_PER_HOUR = int(os.environ.get("MAX_ALERTS_PER_HOUR", "10"))
+
+# Interruptores: pon 0 para apagar un tipo de señal
+ENABLE_FNG = os.environ.get("ENABLE_FNG", "1") == "1"
+ENABLE_LS = os.environ.get("ENABLE_LS", "1") == "1"
+ENABLE_FUNDING = os.environ.get("ENABLE_FUNDING", "1") == "1"
 STREAMS_PER_CONN = int(os.environ.get("STREAMS_PER_CONN", "200"))
-MIN_24H_QUOTE_VOL = float(os.environ.get("MIN_24H_QUOTE_VOL", "100000"))
+MIN_24H_QUOTE_VOL = float(os.environ.get("MIN_24H_QUOTE_VOL", "2000000"))
 PRELOAD_LIMIT = int(os.environ.get("PRELOAD_LIMIT", "400"))
 PRELOAD_CONCURRENCY = int(os.environ.get("PRELOAD_CONCURRENCY", "20"))
 
@@ -65,19 +92,19 @@ FNG_CHECK_INTERVAL = int(os.environ.get("FNG_CHECK_INTERVAL", "900"))
 FNG_COOLDOWN = int(os.environ.get("FNG_COOLDOWN", "21600"))
 
 # ─── Long/Short (top N por volumen de futuros) ────────────────────────────────
-LS_TOP_N = int(os.environ.get("LS_TOP_N", "50"))
+LS_TOP_N = int(os.environ.get("LS_TOP_N", "30"))
 LS_PERIOD = os.environ.get("LS_PERIOD", "5m")  # el dato de Binance se actualiza cada 5 min
 LS_CHECK_INTERVAL = int(os.environ.get("LS_CHECK_INTERVAL", "60"))
-LS_LONG_THRESHOLD = float(os.environ.get("LS_LONG_THRESHOLD", "0.70"))
-LS_SHORT_THRESHOLD = float(os.environ.get("LS_SHORT_THRESHOLD", "0.70"))
-LS_COOLDOWN = int(os.environ.get("LS_COOLDOWN", "3600"))
+LS_LONG_THRESHOLD = float(os.environ.get("LS_LONG_THRESHOLD", "0.75"))
+LS_SHORT_THRESHOLD = float(os.environ.get("LS_SHORT_THRESHOLD", "0.75"))
+LS_COOLDOWN = int(os.environ.get("LS_COOLDOWN", "14400"))
 LS_CONCURRENCY = int(os.environ.get("LS_CONCURRENCY", "16"))
-LS_MAX_PER_CYCLE = int(os.environ.get("LS_MAX_PER_CYCLE", "10"))
+LS_MAX_PER_CYCLE = int(os.environ.get("LS_MAX_PER_CYCLE", "3"))
 
 # ─── Funding Rate (todos los perpetuos) ───────────────────────────────────────
-FUNDING_THRESHOLD = float(os.environ.get("FUNDING_THRESHOLD", "0.001"))  # 0.1%
-FUNDING_COOLDOWN = int(os.environ.get("FUNDING_COOLDOWN", "7200"))
-FUNDING_MAX_PER_MSG = int(os.environ.get("FUNDING_MAX_PER_MSG", "15"))
+FUNDING_THRESHOLD = float(os.environ.get("FUNDING_THRESHOLD", "0.002"))  # 0.2%
+FUNDING_COOLDOWN = int(os.environ.get("FUNDING_COOLDOWN", "14400"))
+FUNDING_MAX_PER_MSG = int(os.environ.get("FUNDING_MAX_PER_MSG", "5"))
 
 # ─── Endpoints ────────────────────────────────────────────────────────────────
 BINANCE_REST = "https://api.binance.com/api/v3/exchangeInfo"
@@ -103,6 +130,21 @@ log = logging.getLogger("bot")
 
 sentiment_state = {"fng_value": None, "fng_label": None}
 _tasks = set()
+
+
+_sent_spot = collections.deque()
+
+
+def spot_allowed(now):
+    """Tope de señales de volumen por hora (ventana deslizante)."""
+    if MAX_ALERTS_PER_HOUR <= 0:
+        return True
+    while _sent_spot and now - _sent_spot[0] > 3600:
+        _sent_spot.popleft()
+    if len(_sent_spot) >= MAX_ALERTS_PER_HOUR:
+        return False
+    _sent_spot.append(now)
+    return True
 
 
 def spawn(coro):
@@ -133,7 +175,7 @@ class Notifier:
 
     def send(self, text, buttons=None, prio=PRIO_FUNDING):
         """buttons: lista de (texto, url). Un botón por fila."""
-        self.q.put_nowait((prio, next(self.seq), text, buttons, 0))
+        self.q.put_nowait((prio, next(self.seq), text, buttons, 0, time.time()))
 
     async def start(self):
         try:  # abre la conexión TLS de antemano → el primer mensaje sale sin handshake
@@ -145,7 +187,7 @@ class Notifier:
 
     async def _worker(self):
         while True:
-            prio, seq, text, buttons, tries = await self.q.get()
+            prio, seq, text, buttons, tries, created = await self.q.get()
             payload = {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True}
             if buttons:
                 payload["reply_markup"] = {
@@ -155,6 +197,8 @@ class Notifier:
             try:
                 r = await self.client.post(f"{self.base}/sendMessage", json=payload)
                 if r.status_code == 200:
+                    if prio == PRIO_SPOT:
+                        log.info("Telegram OK: %d ms desde la detección (cola+envío)", (time.time() - created) * 1000)
                     continue
                 if r.status_code == 429:
                     try:
@@ -172,7 +216,7 @@ class Notifier:
 
             if tries < TG_RETRIES:
                 await asyncio.sleep(retry_after)
-                self.q.put_nowait((prio, seq, text, buttons, tries + 1))
+                self.q.put_nowait((prio, seq, text, buttons, tries + 1, created))
 
 
 FNG_ES = {
@@ -269,55 +313,83 @@ async def preload_history(client, symbols, vols):
     log.info("Historial precargado para %d/%d pares", loaded, len(to_load))
 
 
-def check(sym, k, vols, last, alerted, now):
+STARTED = time.time()
+_roll = {}  # sym -> deque[(ts, precio, vol_delta, compra_delta)]
+_prev = {}  # sym -> (inicio_vela, vol_acum, compra_acum)
+
+
+def roll_update(sym, k, now):
+    """Convierte las actualizaciones acumuladas de la vela en una ventana móvil de ROLL_SECONDS."""
+    c = float(k["c"])
+    qv = float(k["q"])
+    bq = float(k.get("Q", 0))
+    t = k["t"]
+    p = _prev.get(sym)
+    if p is None:  # primera actualización: no sabemos cuánto es nuevo
+        dv = db = 0.0
+    elif p[0] == t:
+        dv, db = max(qv - p[1], 0.0), max(bq - p[2], 0.0)
+    else:  # vela nueva
+        dv, db = qv, bq
+    _prev[sym] = (t, qv, bq)
+    dq = _roll.get(sym)
+    if dq is None:
+        dq = _roll[sym] = collections.deque()
+    dq.append((now, c, dv, db))
+    cutoff = now - ROLL_SECONDS
+    while dq and dq[0][0] < cutoff:
+        dq.popleft()
+    return dq
+
+
+def check(sym, k, vols, last, now):
     """
-    Se llama en CADA actualización de vela (abierta o cerrada).
-    Niveles:
-      1 = AVISO TEMPRANO (subida >= EARLY_MOVE)
-      2 = CONFIRMADO     (subida >= MIN_MOVE)
-    Ambos exigen volumen >= VOL_RATIO x promedio y presión compradora >= MIN_BUY_PCT.
-    `last` guarda (último_nivel1, último_nivel2) por símbolo; `alerted` guarda (vela, nivel).
-    Devuelve (nivel, ratio, move, qv, precio, buy_pct) o None.
+    Se llama en CADA actualización de vela (~2 s). Mide sobre una ventana móvil de ROLL_SECONDS
+    (así detecta pumps que cruzan el cambio de vela y no espera a que la vela acumule la subida).
+    Niveles: 1 = señal/aviso temprano (>= EARLY_MOVE), 2 = confirmado (>= MIN_MOVE, solo si CONFIRM_ENABLED).
+    Filtros de calidad: volumen >= VOL_RATIO x promedio, compras agresivas, cierre cerca del máximo.
+    Devuelve (nivel, ratio, subida, vol_ventana, precio, %compras) o None.
     """
     hist = vols.get(sym)
     if hist is None:
         hist = vols[sym] = collections.deque(maxlen=WINDOW)
-    qv = float(k["q"])
+    dq = roll_update(sym, k, now)
     result = None
 
-    if len(hist) == WINDOW:
-        o = float(k["o"])
-        c = float(k["c"])
-        if o > 0 and qv >= MIN_QUOTE_VOL:
-            move = (c - o) / o
-            min_move = EARLY_MOVE if EARLY_ENABLED else MIN_MOVE
-            if move >= min_move:
-                avg = sum(hist) / WINDOW
-                if avg > 0 and qv >= VOL_RATIO * avg:
-                    buy_pct = float(k.get("Q", 0)) / qv if qv > 0 else 0.0
-                    if buy_pct >= MIN_BUY_PCT:
-                        t = k["t"]
-                        prev_t, prev_level = alerted.get(sym, (None, 0))
-                        done_level = prev_level if prev_t == t else 0
-                        l1, l2 = last.get(sym, (0, 0))
-                        level = 0
-                        if move >= MIN_MOVE:
-                            if done_level < 2 and now - l2 > COOLDOWN:
-                                level = 2
-                        elif EARLY_ENABLED:
-                            if done_level < 1 and now - l1 > COOLDOWN and now - l2 > COOLDOWN:
-                                level = 1
-                        if level:
-                            last[sym] = (now, now) if level == 2 else (now, l2)
-                            alerted[sym] = (t, level)
-                            result = (level, qv / avg, move, qv, c, buy_pct)
+    if len(hist) == WINDOW and len(dq) >= 3 and now - STARTED >= ROLL_SECONDS:
+        vol = sum(d[2] for d in dq)
+        if vol >= MIN_QUOTE_VOL:
+            avg = sum(hist) / WINDOW  # volumen medio por minuto (velas cerradas)
+            ratio = vol / (avg * ROLL_SECONDS / 60) if avg > 0 else 0.0
+            if ratio >= VOL_RATIO:
+                prices = [d[1] for d in dq]
+                low, high, c = min(prices), max(prices), prices[-1]
+                move = c / low - 1 if low > 0 else 0.0
+                buy_pct = sum(d[3] for d in dq) / vol
+                close_pos = (c - low) / (high - low) if high > low else 1.0
+                if (
+                    buy_pct >= MIN_BUY_PCT
+                    and close_pos >= MIN_CLOSE_POS
+                    and (MAX_MOVE <= 0 or move <= MAX_MOVE)
+                ):
+                    l1, l2 = last.get(sym, (0, 0))
+                    level = 0
+                    if CONFIRM_ENABLED and move >= MIN_MOVE:
+                        if now - l2 > COOLDOWN:
+                            level = 2
+                    elif EARLY_ENABLED and move >= EARLY_MOVE:
+                        if now - l1 > COOLDOWN and now - l2 > COOLDOWN:
+                            level = 1
+                    if level:
+                        last[sym] = (now, now) if level == 2 else (now, l2)
+                        result = (level, ratio, move, vol, c, buy_pct)
 
     if k["x"]:  # vela cerrada → entra al histórico
-        hist.append(qv)
+        hist.append(float(k["q"]))
     return result
 
 
-async def watch_group(group, tg, vols, last, alerted):
+async def watch_group(group, tg, vols, last):
     streams = "/".join(f"{s.lower()}@kline_{INTERVAL}" for s in group)
     url = BINANCE_WS + streams
     backoff = 3
@@ -333,26 +405,34 @@ async def watch_group(group, tg, vols, last, alerted):
                     k = msg.get("data", {}).get("k")
                     if not k:
                         continue
-                    res = check(k["s"], k, vols, last, alerted, time.time())
+                    now = time.time()
+                    res = check(k["s"], k, vols, last, now)
                     if not res:
                         continue
-                    level, ratio, move, qv, price, buy_pct = res
+                    level, ratio, move, vol, price, buy_pct = res
                     sym = k["s"]
+                    if not spot_allowed(now):
+                        log.info("Tope por hora alcanzado: omito %s", sym)
+                        continue
                     base = sym[: -len(QUOTE)]
-                    head = "⚡ AVISO TEMPRANO" if level == 1 else "📈 CONFIRMADO"
+                    if level == 2:
+                        head = "📈 CONFIRMADO"
+                    else:
+                        head = "⚡ AVISO TEMPRANO" if CONFIRM_ENABLED else "⚡ SEÑAL"
                     tg.send(
-                        f"{head} · {base}/{QUOTE} ({INTERVAL})\n"
+                        f"{head} · {base}/{QUOTE}\n"
+                        f"Subida en {ROLL_SECONDS}s: +{move * 100:.2f}% (desde el mínimo)\n"
                         f"Volumen: {ratio:.1f}x el promedio\n"
-                        f"Subida de la vela: {move * 100:.2f}%\n"
-                        f"Compras agresivas: {buy_pct * 100:.0f}% del volumen\n"
+                        f"Compras agresivas: {buy_pct * 100:.0f}%\n"
                         f"Precio: {price:.8g}\n"
-                        f"Volumen en {QUOTE}: {qv:,.0f}"
+                        f"Volumen {ROLL_SECONDS}s: {vol:,.0f} {QUOTE}\n"
+                        f"Detectado: {hhmmss(now)}"
                         f"{fng_line()}",
                         buttons=[(f"Abrir {base}/{QUOTE}", spot_url(base))],
                         prio=PRIO_SPOT,
                     )
                     ev = msg["data"].get("E")
-                    lag = f" | retraso evento→bot {int(time.time() * 1000 - ev)} ms" if ev else ""
+                    lag = f" | retraso Binance→bot {int(now * 1000 - ev)} ms" if ev else ""
                     log.info("SEÑAL VOLUMEN N%d %s %.1fx +%.2f%% compras %.0f%%%s", level, sym, ratio, move * 100, buy_pct * 100, lag)
         except Exception as e:
             log.warning("Conexión spot caída (%s). Reintento en %ds", e, backoff)
@@ -621,12 +701,14 @@ async def main():
             raise RuntimeError("No quedaron pares spot para escanear")
         futures_symbols = await fetch_futures_symbols(client)
 
-        vols, last, alerted = {}, {}, {}
+        vols, last = {}, {}
 
         # Sentimiento y funding arrancan ya, sin esperar a la precarga de historial
-        spawn(monitor_fear_greed(client, tg))
-        spawn(monitor_funding(client, tg))
-        if futures_symbols:
+        if ENABLE_FNG:
+            spawn(monitor_fear_greed(client, tg))
+        if ENABLE_FUNDING:
+            spawn(monitor_funding(client, tg))
+        if ENABLE_LS and futures_symbols:
             spawn(monitor_long_short(client, tg, futures_symbols))
 
         await preload_history(client, symbols, vols)
@@ -634,15 +716,16 @@ async def main():
         tg.send(
             f"✅ Bot iniciado (solo señales, no opera)\n"
             f"• Volumen spot: {len(symbols)} pares {QUOTE} ({INTERVAL}), tiempo real\n"
-            f"• Aviso temprano ≥{EARLY_MOVE * 100:.1f}% y confirmado ≥{MIN_MOVE * 100:.1f}%, compras ≥{MIN_BUY_PCT * 100:.0f}%\n"
-            f"• Funding (tasa de financiación): todos los perpetuos USDT-M, en vivo\n"
-            f"• Largos/Cortos: top {min(LS_TOP_N, len(futures_symbols))} futuros\n"
-            f"• Índice de Miedo y Codicia activo",
+            f"• Señal: ≥{EARLY_MOVE * 100:.1f}% en {ROLL_SECONDS}s (máx {MAX_MOVE * 100:.0f}%), compras ≥{MIN_BUY_PCT * 100:.0f}%\n"
+            f"• Filtros: volumen ≥{VOL_RATIO:g}x, compras ≥{MIN_BUY_PCT * 100:.0f}%, máx {MAX_ALERTS_PER_HOUR}/hora\n"
+            f"• Funding {'activo (±' + format(FUNDING_THRESHOLD * 100, '.2f') + '%)' if ENABLE_FUNDING else 'apagado'}"
+            f" | Largos/Cortos {'activo' if ENABLE_LS else 'apagado'}"
+            f" | Miedo y Codicia {'activo' if ENABLE_FNG else 'apagado'}",
             prio=PRIO_LS,
         )
 
         groups = [symbols[i:i + STREAMS_PER_CONN] for i in range(0, len(symbols), STREAMS_PER_CONN)]
-        await asyncio.gather(*(watch_group(g, tg, vols, last, alerted) for g in groups))
+        await asyncio.gather(*(watch_group(g, tg, vols, last) for g in groups))
 
 
 def run():

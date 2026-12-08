@@ -5,9 +5,12 @@ tú abres cada señal a mano (cada mensaje trae un botón que abre el par en Bin
 
 ## Señales
 
-1. **Volumen spot USDT**: se evalúa en cada actualización de la vela abierta (~2 s), sin esperar al cierre.
-   Dos niveles: ⚡ **AVISO TEMPRANO** (≥`EARLY_MOVE`, 0.7%) y 📈 **CONFIRMADO** (≥`MIN_MOVE`, 2%).
-   Ambos exigen volumen ≥`VOL_RATIO`x y que al menos `MIN_BUY_PCT` (60%) del volumen sea compra agresiva.
+1. **Volumen spot USDT**: ventana móvil de `ROLL_SECONDS` (60 s), evaluada cada ~2 s. La subida se mide desde el
+   **mínimo de la ventana**, así detecta pumps que cruzan el cambio de vela. Filtros de calidad: volumen ≥`VOL_RATIO`x (5),
+   compras agresivas ≥`MIN_BUY_PCT` (65%), precio cerca del máximo de la ventana (`MIN_CLOSE_POS`), pares con ≥2M USDT/24h,
+   tope de `MAX_ALERTS_PER_HOUR` (10) y descarte si ya subió más de `MAX_MOVE` (8%, llega tarde).
+   Señal ⚡ a partir de `EARLY_MOVE` (1%). Con `CONFIRM_ENABLED=1` llega además un 📈 CONFIRMADO en `MIN_MOVE` (2%).
+   Cada aviso muestra la hora de detección; en los logs verás `Telegram OK: N ms desde la detección`.
 2. **Funding extremo**: stream en vivo de todos los perpetuos USDT-M, agrupado en un solo mensaje.
 3. **Long/Short**: top N futuros por volumen, consulta cada 60 s.
 4. **Fear & Greed**: alertas en extremos + contexto en las señales de volumen.

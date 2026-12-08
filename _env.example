@@ -9,15 +9,26 @@ TG_RETRIES=3      # reintentos (429 respeta el retry_after de Telegram)
 QUOTE_ASSET=USDT
 INTERVAL=1m
 WINDOW=20
-VOL_RATIO=3
+VOL_RATIO=5
 MIN_MOVE=0.02          # nivel CONFIRMADO (+2%)
-EARLY_ENABLED=1        # 1 = activa el AVISO TEMPRANO, 0 = solo confirmado
-EARLY_MOVE=0.007       # nivel AVISO TEMPRANO (+0.7%)
-MIN_BUY_PCT=0.60       # mínimo % de compras agresivas (0 = sin filtro)
-MIN_QUOTE_VOL=50000
+EARLY_ENABLED=1        # señal temprana
+EARLY_MOVE=0.01        # subida mínima en la ventana (+1%)
+CONFIRM_ENABLED=0      # 1 = además una 2ª señal CONFIRMADO en MIN_MOVE
+ROLL_SECONDS=60        # ventana móvil: subida medida desde el mínimo de los últimos N s
+MAX_MOVE=0.08          # si ya subió más de esto en la ventana, llega tarde: se descarta (0 = sin límite)
+TZ_NAME=Europe/Madrid  # hora mostrada en 'Detectado'
+MIN_BUY_PCT=0.65       # mínimo % de compras agresivas (0 = sin filtro)
+MIN_CLOSE_POS=0.75     # la vela debe cerrar en el 25% alto de su rango (0 = sin filtro)
+MAX_ALERTS_PER_HOUR=10 # tope de señales de volumen por hora (0 = sin tope)
+
+# --- Interruptores (0 = apagar ese tipo de señal) ---
+ENABLE_FNG=1
+ENABLE_LS=1
+ENABLE_FUNDING=1
+MIN_QUOTE_VOL=150000
 COOLDOWN=900
 STREAMS_PER_CONN=200
-MIN_24H_QUOTE_VOL=100000
+MIN_24H_QUOTE_VOL=2000000
 PRELOAD_LIMIT=400
 PRELOAD_CONCURRENCY=20
 
@@ -28,16 +39,16 @@ FNG_CHECK_INTERVAL=900
 FNG_COOLDOWN=21600
 
 # --- Long/Short Ratio (top N futuros por volumen) ---
-LS_TOP_N=50
+LS_TOP_N=30
 LS_PERIOD=5m
 LS_CHECK_INTERVAL=60
-LS_LONG_THRESHOLD=0.70
-LS_SHORT_THRESHOLD=0.70
-LS_COOLDOWN=3600
+LS_LONG_THRESHOLD=0.75
+LS_SHORT_THRESHOLD=0.75
+LS_COOLDOWN=14400
 LS_CONCURRENCY=16
-LS_MAX_PER_CYCLE=10
+LS_MAX_PER_CYCLE=3
 
 # --- Funding Rate (stream en vivo de TODOS los perpetuos USDT-M) ---
-FUNDING_THRESHOLD=0.001
-FUNDING_COOLDOWN=7200
-FUNDING_MAX_PER_MSG=15
+FUNDING_THRESHOLD=0.002
+FUNDING_COOLDOWN=14400
+FUNDING_MAX_PER_MSG=5
