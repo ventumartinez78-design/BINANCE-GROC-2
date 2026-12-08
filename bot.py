@@ -37,7 +37,9 @@ except ImportError:  # pragma: no cover
 # ─── Configuración base ───────────────────────────────────────────────────────
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-TG_WORKERS = int(os.environ.get("TG_WORKERS", "3"))
+TG_WORKERS = int(os.environ.get("TG_WORKERS", "4"))
+TG_TIMEOUT = float(os.environ.get("TG_TIMEOUT", "6"))
+TG_RETRIES = int(os.environ.get("TG_RETRIES", "3"))
 
 QUOTE = os.environ.get("QUOTE_ASSET", "USDT")
 INTERVAL = os.environ.get("INTERVAL", "1m")
@@ -119,7 +121,7 @@ class Notifier:
         self.base = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
         self.client = httpx.AsyncClient(
             limits=httpx.Limits(max_keepalive_connections=8, max_connections=8, keepalive_expiry=120),
-            timeout=httpx.Timeout(10, connect=5),
+            timeout=httpx.Timeout(TG_TIMEOUT, connect=4),
         )
         self.q = asyncio.PriorityQueue()
         self.seq = itertools.count()
@@ -163,14 +165,23 @@ class Notifier:
                 log.error("Error Telegram: %s", safe(e))
                 retry_after = 0.5
 
-            if tries < 4:
+            if tries < TG_RETRIES:
                 await asyncio.sleep(retry_after)
                 self.q.put_nowait((prio, seq, text, buttons, tries + 1))
 
 
+FNG_ES = {
+    "Extreme Fear": "Miedo extremo",
+    "Fear": "Miedo",
+    "Neutral": "Neutral",
+    "Greed": "Codicia",
+    "Extreme Greed": "Codicia extrema",
+}
+
+
 def fng_line():
     v, label = sentiment_state["fng_value"], sentiment_state["fng_label"]
-    return "" if v is None else f"\nFear & Greed: {v} ({label})"
+    return "" if v is None else f"\nMiedo y Codicia: {v} ({FNG_ES.get(label, label)})"
 
 
 def spot_url(base):
@@ -373,12 +384,12 @@ async def monitor_fear_greed(client, tg):
             if zone and zone != last_zone and (now - last_ts) > FNG_COOLDOWN:
                 emoji = "😨" if zone == "fear" else "🤑"
                 msg = (
-                    "Extreme Fear → posible oportunidad de compra (contrarian)"
+                    "Miedo extremo → posible oportunidad de compra (a contracorriente)"
                     if zone == "fear"
-                    else "Extreme Greed → posible sobrecalentamiento"
+                    else "Codicia extrema → posible sobrecalentamiento del mercado"
                 )
                 tg.send(
-                    f"{emoji} Fear & Greed Index: {value} — {label}\n{msg}",
+                    f"{emoji} Índice de Miedo y Codicia: {value} — {FNG_ES.get(label, label)}\n{msg}",
                     buttons=[("Ver índice", "https://alternative.me/crypto/fear-and-greed-index/")],
                     prio=PRIO_FNG,
                 )
@@ -448,16 +459,16 @@ async def monitor_long_short(client, tg, futures_symbols):
                 continue
             alerts, score = [], 0.0
             if d["long"] >= LS_LONG_THRESHOLD:
-                alerts.append(f"Global Longs {d['long'] * 100:.1f}%")
+                alerts.append(f"Global: largos {d['long'] * 100:.1f}%")
                 score = max(score, d["long"])
             if d["short"] >= LS_SHORT_THRESHOLD:
-                alerts.append(f"Global Shorts {d['short'] * 100:.1f}%")
+                alerts.append(f"Global: cortos {d['short'] * 100:.1f}%")
                 score = max(score, d["short"])
             if d["top_long"] is not None and d["top_long"] >= LS_LONG_THRESHOLD:
-                alerts.append(f"Top Traders Longs {d['top_long'] * 100:.1f}%")
+                alerts.append(f"Traders top: largos {d['top_long'] * 100:.1f}%")
                 score = max(score, d["top_long"])
             if d["top_short"] is not None and d["top_short"] >= LS_SHORT_THRESHOLD:
-                alerts.append(f"Top Traders Shorts {d['top_short'] * 100:.1f}%")
+                alerts.append(f"Traders top: cortos {d['top_short'] * 100:.1f}%")
                 score = max(score, d["top_short"])
             if alerts:
                 found.append((score, d, alerts))
@@ -465,11 +476,11 @@ async def monitor_long_short(client, tg, futures_symbols):
         found.sort(key=lambda x: x[0], reverse=True)
         for _, d, alerts in found[:LS_MAX_PER_CYCLE]:
             lines = [
-                f"⚖️ Long/Short {d['sym']} ({LS_PERIOD})",
-                f"Global → L {d['long'] * 100:.1f}% / S {d['short'] * 100:.1f}% (ratio {d['ratio']:.2f})",
+                f"⚖️ Largos/Cortos {d['sym']} ({LS_PERIOD})",
+                f"Global → largos {d['long'] * 100:.1f}% / cortos {d['short'] * 100:.1f}% (ratio {d['ratio']:.2f})",
             ]
             if d["top_long"] is not None:
-                lines.append(f"Top Traders → L {d['top_long'] * 100:.1f}% / S {d['top_short'] * 100:.1f}%")
+                lines.append(f"Traders top → largos {d['top_long'] * 100:.1f}% / cortos {d['top_short'] * 100:.1f}%")
             lines.append("")
             lines.extend(f"• {a}" for a in alerts)
             tg.send("\n".join(lines), buttons=[(f"Abrir {d['sym']}", fut_url(d["sym"]))], prio=PRIO_LS)
@@ -500,11 +511,11 @@ def process_funding(items, last, tg):
         return
     ext.sort(key=lambda x: abs(x[1]), reverse=True)
     shown = ext[:FUNDING_MAX_PER_MSG]
-    lines = [f"💰 Funding extremo (umbral ±{FUNDING_THRESHOLD * 100:.2f}%)", ""]
+    lines = [f"💰 Funding extremo — tasa de financiación (umbral ±{FUNDING_THRESHOLD * 100:.2f}%)", ""]
     for sym, rate, _ in shown:
         last[sym] = now  # solo los mostrados entran en cooldown
         emoji = "🔥" if abs(rate) >= FUNDING_THRESHOLD * 2 else "•"
-        who = "longs pagan" if rate > 0 else "shorts pagan"
+        who = "los largos pagan" if rate > 0 else "los cortos pagan"
         lines.append(f"{emoji} {sym}: {rate * 100:+.4f}% ({who})")
     buttons = [(f"Abrir {s}", fut_url(s)) for s, _, _ in shown[:5]]
     tg.send("\n".join(lines), buttons=buttons, prio=PRIO_FUNDING)
@@ -595,9 +606,9 @@ async def main():
         tg.send(
             f"✅ Bot iniciado (solo señales, no opera)\n"
             f"• Volumen spot: {len(symbols)} pares {QUOTE} ({INTERVAL}), alerta en tiempo real\n"
-            f"• Funding: todos los perpetuos USDT-M, en vivo\n"
-            f"• Long/Short: top {min(LS_TOP_N, len(futures_symbols))} futuros\n"
-            f"• Fear & Greed activo",
+            f"• Funding (tasa de financiación): todos los perpetuos USDT-M, en vivo\n"
+            f"• Largos/Cortos: top {min(LS_TOP_N, len(futures_symbols))} futuros\n"
+            f"• Índice de Miedo y Codicia activo",
             prio=PRIO_LS,
         )
 
