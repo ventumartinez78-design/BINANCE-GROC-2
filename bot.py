@@ -48,6 +48,11 @@ VOL_RATIO = float(os.environ.get("VOL_RATIO", "3"))
 MIN_MOVE = float(os.environ.get("MIN_MOVE", "0.02"))
 MIN_QUOTE_VOL = float(os.environ.get("MIN_QUOTE_VOL", "50000"))
 COOLDOWN = int(os.environ.get("COOLDOWN", "900"))
+# Alerta en dos niveles: AVISO TEMPRANO (EARLY_MOVE) y CONFIRMADO (MIN_MOVE)
+EARLY_ENABLED = os.environ.get("EARLY_ENABLED", "1") == "1"
+EARLY_MOVE = float(os.environ.get("EARLY_MOVE", "0.007"))
+# Presión compradora mínima: parte del volumen de la vela que fue compra agresiva (taker buy)
+MIN_BUY_PCT = float(os.environ.get("MIN_BUY_PCT", "0.60"))
 STREAMS_PER_CONN = int(os.environ.get("STREAMS_PER_CONN", "200"))
 MIN_24H_QUOTE_VOL = float(os.environ.get("MIN_24H_QUOTE_VOL", "100000"))
 PRELOAD_LIMIT = int(os.environ.get("PRELOAD_LIMIT", "400"))
@@ -267,8 +272,12 @@ async def preload_history(client, symbols, vols):
 def check(sym, k, vols, last, alerted, now):
     """
     Se llama en CADA actualización de vela (abierta o cerrada).
-    Dispara en cuanto se cumplen las condiciones, sin esperar al cierre.
-    Devuelve (ratio, move, qv, precio) o None.
+    Niveles:
+      1 = AVISO TEMPRANO (subida >= EARLY_MOVE)
+      2 = CONFIRMADO     (subida >= MIN_MOVE)
+    Ambos exigen volumen >= VOL_RATIO x promedio y presión compradora >= MIN_BUY_PCT.
+    `last` guarda (último_nivel1, último_nivel2) por símbolo; `alerted` guarda (vela, nivel).
+    Devuelve (nivel, ratio, move, qv, precio, buy_pct) o None.
     """
     hist = vols.get(sym)
     if hist is None:
@@ -276,15 +285,32 @@ def check(sym, k, vols, last, alerted, now):
     qv = float(k["q"])
     result = None
 
-    if len(hist) == WINDOW and alerted.get(sym) != k["t"]:
+    if len(hist) == WINDOW:
         o = float(k["o"])
         c = float(k["c"])
-        if o > 0 and qv >= MIN_QUOTE_VOL and (c - o) / o >= MIN_MOVE:
-            avg = sum(hist) / WINDOW
-            if avg > 0 and qv >= VOL_RATIO * avg and now - last.get(sym, 0) > COOLDOWN:
-                last[sym] = now
-                alerted[sym] = k["t"]  # una sola alerta por vela
-                result = (qv / avg, (c - o) / o, qv, c)
+        if o > 0 and qv >= MIN_QUOTE_VOL:
+            move = (c - o) / o
+            min_move = EARLY_MOVE if EARLY_ENABLED else MIN_MOVE
+            if move >= min_move:
+                avg = sum(hist) / WINDOW
+                if avg > 0 and qv >= VOL_RATIO * avg:
+                    buy_pct = float(k.get("Q", 0)) / qv if qv > 0 else 0.0
+                    if buy_pct >= MIN_BUY_PCT:
+                        t = k["t"]
+                        prev_t, prev_level = alerted.get(sym, (None, 0))
+                        done_level = prev_level if prev_t == t else 0
+                        l1, l2 = last.get(sym, (0, 0))
+                        level = 0
+                        if move >= MIN_MOVE:
+                            if done_level < 2 and now - l2 > COOLDOWN:
+                                level = 2
+                        elif EARLY_ENABLED:
+                            if done_level < 1 and now - l1 > COOLDOWN and now - l2 > COOLDOWN:
+                                level = 1
+                        if level:
+                            last[sym] = (now, now) if level == 2 else (now, l2)
+                            alerted[sym] = (t, level)
+                            result = (level, qv / avg, move, qv, c, buy_pct)
 
     if k["x"]:  # vela cerrada → entra al histórico
         hist.append(qv)
@@ -310,13 +336,15 @@ async def watch_group(group, tg, vols, last, alerted):
                     res = check(k["s"], k, vols, last, alerted, time.time())
                     if not res:
                         continue
-                    ratio, move, qv, price = res
+                    level, ratio, move, qv, price, buy_pct = res
                     sym = k["s"]
                     base = sym[: -len(QUOTE)]
+                    head = "⚡ AVISO TEMPRANO" if level == 1 else "📈 CONFIRMADO"
                     tg.send(
-                        f"📈 {base}/{QUOTE} ({INTERVAL})\n"
+                        f"{head} · {base}/{QUOTE} ({INTERVAL})\n"
                         f"Volumen: {ratio:.1f}x el promedio\n"
                         f"Subida de la vela: {move * 100:.2f}%\n"
+                        f"Compras agresivas: {buy_pct * 100:.0f}% del volumen\n"
                         f"Precio: {price:.8g}\n"
                         f"Volumen en {QUOTE}: {qv:,.0f}"
                         f"{fng_line()}",
@@ -325,7 +353,7 @@ async def watch_group(group, tg, vols, last, alerted):
                     )
                     ev = msg["data"].get("E")
                     lag = f" | retraso evento→bot {int(time.time() * 1000 - ev)} ms" if ev else ""
-                    log.info("SEÑAL VOLUMEN %s %.1fx +%.2f%%%s", sym, ratio, move * 100, lag)
+                    log.info("SEÑAL VOLUMEN N%d %s %.1fx +%.2f%% compras %.0f%%%s", level, sym, ratio, move * 100, buy_pct * 100, lag)
         except Exception as e:
             log.warning("Conexión spot caída (%s). Reintento en %ds", e, backoff)
             await asyncio.sleep(backoff)
@@ -605,7 +633,8 @@ async def main():
 
         tg.send(
             f"✅ Bot iniciado (solo señales, no opera)\n"
-            f"• Volumen spot: {len(symbols)} pares {QUOTE} ({INTERVAL}), alerta en tiempo real\n"
+            f"• Volumen spot: {len(symbols)} pares {QUOTE} ({INTERVAL}), tiempo real\n"
+            f"• Aviso temprano ≥{EARLY_MOVE * 100:.1f}% y confirmado ≥{MIN_MOVE * 100:.1f}%, compras ≥{MIN_BUY_PCT * 100:.0f}%\n"
             f"• Funding (tasa de financiación): todos los perpetuos USDT-M, en vivo\n"
             f"• Largos/Cortos: top {min(LS_TOP_N, len(futures_symbols))} futuros\n"
             f"• Índice de Miedo y Codicia activo",

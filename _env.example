@@ -1,14 +1,19 @@
 # Copia estos valores en las Variables de Railway. No subas un .env real a GitHub.
 TELEGRAM_TOKEN=123456:ABC-tu-token-de-botfather
 TELEGRAM_CHAT_ID=123456789
-TG_WORKERS=3
+TG_WORKERS=4      # envíos concurrentes (Telegram limita ~1 msg/s por chat; más no acelera)
+TG_TIMEOUT=6      # segundos por mensaje
+TG_RETRIES=3      # reintentos (429 respeta el retry_after de Telegram)
 
 # --- Volumen spot (alerta en tiempo real, sin esperar al cierre de la vela) ---
 QUOTE_ASSET=USDT
 INTERVAL=1m
 WINDOW=20
 VOL_RATIO=3
-MIN_MOVE=0.02
+MIN_MOVE=0.02          # nivel CONFIRMADO (+2%)
+EARLY_ENABLED=1        # 1 = activa el AVISO TEMPRANO, 0 = solo confirmado
+EARLY_MOVE=0.007       # nivel AVISO TEMPRANO (+0.7%)
+MIN_BUY_PCT=0.60       # mínimo % de compras agresivas (0 = sin filtro)
 MIN_QUOTE_VOL=50000
 COOLDOWN=900
 STREAMS_PER_CONN=200
