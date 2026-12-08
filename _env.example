@@ -1,11 +1,11 @@
 # Copia estos valores en las Variables de Railway. No subas un .env real a GitHub.
 TELEGRAM_TOKEN=123456:ABC-tu-token-de-botfather
 TELEGRAM_CHAT_ID=123456789
-TG_WORKERS=4      # envíos concurrentes (Telegram limita ~1 msg/s por chat; más no acelera)
+TG_WORKERS=4      # workers de la cola (F&G y Largos/Cortos). Las señales de volumen salen sin cola
 TG_TIMEOUT=6      # segundos por mensaje
 TG_RETRIES=3      # reintentos (429 respeta el retry_after de Telegram)
 
-# --- Volumen spot (alerta en tiempo real, sin esperar al cierre de la vela) ---
+# --- Volumen de FUTUROS perpetuos USDT-M (alerta en tiempo real, sin esperar al cierre de la vela) ---
 QUOTE_ASSET=USDT
 INTERVAL=1m
 WINDOW=20
@@ -24,11 +24,10 @@ MAX_ALERTS_PER_HOUR=10 # tope de señales de volumen por hora (0 = sin tope)
 # --- Interruptores (0 = apagar ese tipo de señal) ---
 ENABLE_FNG=1
 ENABLE_LS=1
-ENABLE_FUNDING=1
 MIN_QUOTE_VOL=150000
 COOLDOWN=900
 STREAMS_PER_CONN=200
-MIN_24H_QUOTE_VOL=2000000
+MIN_24H_QUOTE_VOL=2000000  # solo futuros con ≥2M USDT/24h
 PRELOAD_LIMIT=400
 PRELOAD_CONCURRENCY=20
 
@@ -48,7 +47,3 @@ LS_COOLDOWN=14400
 LS_CONCURRENCY=16
 LS_MAX_PER_CYCLE=3
 
-# --- Funding Rate (stream en vivo de TODOS los perpetuos USDT-M) ---
-FUNDING_THRESHOLD=0.002
-FUNDING_COOLDOWN=14400
-FUNDING_MAX_PER_MSG=5
